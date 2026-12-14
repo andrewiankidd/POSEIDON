@@ -6,6 +6,7 @@
 //! as a library - it constructs a `Service`, spawns a `Scheduler`, and calls
 //! `Service` methods from its invoke handlers, without ever binding a socket.
 
+mod azcli;
 mod checks;
 mod config_store;
 mod http;
@@ -24,9 +25,10 @@ pub use http::router;
 pub use poseidon_ai::{AiConfig, LlmConfig, OFFLINE_MODELS, ONLINE_PROVIDERS};
 pub use scheduler::Scheduler;
 pub use service::{
-    AuthStatus, BrowserAuditResult, BrowserSuggestion, CapacityNarrative, DemandClassification,
-    DraftOutcome, PollOutcome, RecapAreaInput, RecapGroupOut, RecapGroupings, RecapItemInput,
-    RecapSummaries, RefineOutcome, Service, SharedService, SigninState, TeamsRefresh, TeamsStatus,
+    ActivityCounts, ActivitySummary, ActivitySummaryRequest, AuthStatus, BrowserAuditResult,
+    BrowserSuggestion, CapacityNarrative, DemandClassification, DraftOutcome, PollOutcome,
+    RecapAreaInput, RecapGroupOut, RecapGroupings, RecapItemInput, RecapSummaries, RefineOutcome,
+    Service, SessionDigestInput, SharedService, SigninState, TeamsRefresh, TeamsStatus,
 };
 
 /// Env var pointing at the static frontend bundle. Set in the Docker image;

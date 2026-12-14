@@ -218,18 +218,15 @@ pub async fn doctor_fix(state: State<'_, AppState>, id: String) -> CmdResult {
     }
 }
 
-/// Interactive sign-in via the Azure CLI **device-code** flow.
+/// Interactive sign-in via the native **device-code** flow (the default: no
+/// `localhost` listener, so corporate networks rarely break it).
 ///
-/// Device code (not the default browser-redirect flow) is used deliberately: it
-/// needs no `localhost` listener, which corporate networks / conditional-access
-/// routinely break - so it works the same on every coworker's machine. `az`
-/// prints the code + URL to stderr; we stream it and emit an `auth-device-code`
-/// Tauri event so the UI can show "go to <url> and enter <code>". The command
-/// stays pending until `az` finishes (the user completes the browser step),
-/// then returns the refreshed auth status.
-///
-/// `--allow-no-subscriptions` so accounts with Azure DevOps access but no Azure
-/// subscription (common) still sign in. `--tenant` targets the org directly.
+/// The code + URL are emitted as an `auth-device-code` Tauri event so the UI can
+/// show "go to <url> and enter <code>". The command stays pending until the
+/// background poll resolves (the user completes the browser step), then returns
+/// the refreshed auth status. If device code fails or is blocked (e.g. by
+/// Conditional Access) the service falls back to the Azure CLI's login; the UI
+/// can also trigger that directly via [`sign_in_azure_cli`].
 #[tauri::command]
 #[tracing::instrument(skip(app, state))]
 pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdResult {
@@ -237,10 +234,16 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdResult {
     // Native device-code sign-in (no Azure CLI): the prompt comes back at once,
     // and the grant completes on the service's background poll. Same flow the
     // hosted web instance uses.
-    let prompt = service
-        .start_web_sign_in()
-        .await
-        .map_err(|e| e.to_string())?;
+    let prompt = match service.start_web_sign_in().await {
+        Ok(p) => p,
+        // Couldn't even start device code: try the Azure CLI's login instead.
+        Err(e) => {
+            return match service.sign_in_azure_cli().await {
+                Ok(status) => Ok(to_value(status)),
+                Err(az) => Err(format!("{e}; Azure CLI fallback: {az}")),
+            };
+        }
+    };
     let _ = app.emit(
         "auth-device-code",
         serde_json::json!({ "url": prompt.url, "code": prompt.code }),
@@ -266,6 +269,15 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdResult {
             return Err("sign-in timed out".into());
         }
     }
+}
+
+/// Sign in by reusing the Azure CLI's login (runs `az login` in the browser if the
+/// CLI isn't already signed in). The fallback when device code is blocked.
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn sign_in_azure_cli(state: State<'_, AppState>) -> CmdResult {
+    let service = state.service()?;
+    service.sign_in_azure_cli().await.map(to_value)
 }
 
 #[tauri::command]
@@ -739,6 +751,50 @@ pub async fn recap_summaries(
         .await
         .map_err(|e| e.to_string())?;
     serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+/// Draft a progress update for one person from their tracker activity in a window.
+#[tauri::command]
+pub async fn activity_summary(
+    state: State<'_, AppState>,
+    request: poseidon_server::ActivitySummaryRequest,
+) -> CmdResult {
+    let service = state.service()?;
+    let result = service
+        .activity_summary(request)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+/// Record that an update was posted now, so the next summary starts from here.
+#[tauri::command]
+pub async fn activity_mark_used(state: State<'_, AppState>) -> CmdResult {
+    let service = state.service()?;
+    let at = service
+        .mark_activity_update_used()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "at": at }))
+}
+
+/// The owner's saved progress-update style.
+#[tauri::command]
+pub async fn activity_style_get(state: State<'_, AppState>) -> CmdResult {
+    let service = state.service()?;
+    let style = service.activity_style().await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "style": style }))
+}
+
+/// Save (or, when empty, clear) the owner's progress-update style.
+#[tauri::command]
+pub async fn activity_style_set(state: State<'_, AppState>, style: String) -> CmdResult {
+    let service = state.service()?;
+    let stored = service
+        .update_activity_style(&style)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "style": stored }))
 }
 
 #[tauri::command]

@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use poseidon_core::{
-    Board, BoardColumn, ColumnKind, EditableField, FieldChange, FieldKind, Pipeline, PipelineRun,
-    PrReviewer, PrStatus, PullRequest, RunStatus, TeamConfig, TeamMember, WorkItem, WorkItemUpdate,
+    ActivityPerson, Board, BoardColumn, ColumnKind, EditableField, FieldChange, FieldKind,
+    Pipeline, PipelineRun, PrReviewer, PrStatus, PullRequest, RunStatus, TeamConfig, TeamMember,
+    WorkItem, WorkItemUpdate,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,6 +35,14 @@ pub struct DeviceCode {
 
 /// Azure DevOps caps the work-item batch endpoint at 200 ids per call.
 const BATCH_LIMIT: usize = 200;
+
+/// Page size when reading one work item's edit history (`wit/workItems/{id}/updates`).
+const UPDATES_PAGE: usize = 200;
+/// Most pages read per work item. History is oldest-first, so this bounds the cost of an item with
+/// thousands of edits at the price of missing its newest ones; no real backlog item gets near it.
+const UPDATES_MAX_PAGES: usize = 10;
+/// How many work items' histories are read at once.
+const UPDATES_PARALLELISM: usize = 8;
 
 /// Page size when walking active PRs. The `git/pullrequests` endpoint has no
 /// continuation token, so we page with `$skip` until a short page ends the walk.
@@ -528,6 +537,44 @@ impl AzureDevOpsProvider {
         Ok(parsed.work_items.into_iter().map(|w| w.id).collect())
     }
 
+    /// As [`Self::wiql_ids`], but with `timePrecision=true` so a time in the query's date
+    /// literals is honoured (without it Azure DevOps truncates to the day).
+    async fn wiql_ids_precise(&self, query: &str) -> Result<Vec<i64>, ProviderError> {
+        let url = self.project_url("wit/wiql", "timePrecision=true");
+        let resp = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "query": query }))
+            .send()
+            .await?;
+        let parsed: WiqlResponse = self.decode(resp, &url).await?;
+        Ok(parsed.work_items.into_iter().map(|w| w.id).collect())
+    }
+
+    /// Every edit made to one work item, oldest first, mapped to provider-agnostic
+    /// [`crate::activity::RawUpdate`]s. Reads the per-edit `updates` endpoint (author + the fields
+    /// each edit changed), not the full-snapshot `revisions` one.
+    async fn fetch_work_item_updates(
+        &self,
+        id: i64,
+    ) -> Result<Vec<crate::activity::RawUpdate>, ProviderError> {
+        let mut out = Vec::new();
+        for page in 0..UPDATES_MAX_PAGES {
+            let url = format!(
+                "{}&$top={UPDATES_PAGE}&$skip={}",
+                self.org_url(&format!("wit/workItems/{id}/updates")),
+                page * UPDATES_PAGE
+            );
+            let resp: UpdatesResponse = self.get_json(&url).await?;
+            let n = resp.value.len();
+            out.extend(map_updates(resp.value));
+            if n < UPDATES_PAGE {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Chunked id fetch: find a ceiling above the highest id, then recursively
     /// split the `[1, ceiling)` id range, subdividing any slice that still trips
     /// the cap. Merged, the slices cover every id with no overlap or gaps.
@@ -701,15 +748,24 @@ impl AzureDevOpsProvider {
 
     /// Batch-fetch full details for a chunk of ids (≤ [`BATCH_LIMIT`]).
     async fn fetch_batch(&self, ids: &[i64]) -> Result<Vec<WorkItem>, ProviderError> {
+        self.fetch_batch_with(ids, false).await
+    }
+
+    /// As [`Self::fetch_batch`]; with `omit_missing`, ids that are deleted or unreadable are
+    /// left out of the result (`errorPolicy: omit`) instead of failing the whole chunk.
+    async fn fetch_batch_with(
+        &self,
+        ids: &[i64],
+        omit_missing: bool,
+    ) -> Result<Vec<WorkItem>, ProviderError> {
         let url = self.org_url("wit/workitemsbatch");
         // `$expand=relations` (mutually exclusive with `fields`) returns every
         // field plus relations, from which we extract linked pull requests.
-        let resp = self
-            .client
-            .post(&url)
-            .json(&serde_json::json!({ "ids": ids, "$expand": "relations" }))
-            .send()
-            .await?;
+        let mut body = serde_json::json!({ "ids": ids, "$expand": "relations" });
+        if omit_missing {
+            body["errorPolicy"] = serde_json::json!("omit");
+        }
+        let resp = self.client.post(&url).json(&body).send().await?;
         let parsed: BatchResponse = self.decode(resp, &url).await?;
         let board_fields = &self.board_info().await.fields;
         Ok(parsed
@@ -816,6 +872,73 @@ impl Provider for AzureDevOpsProvider {
             items.extend(self.fetch_batch(chunk).await?);
         }
         Ok(items)
+    }
+
+    async fn fetch_work_items_touched_by(
+        &self,
+        person: &ActivityPerson,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<WorkItem>, ProviderError> {
+        let ids = self
+            .wiql_ids_precise(&crate::activity::build_touched_wiql(person, since))
+            .await?;
+        let mut items = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(BATCH_LIMIT) {
+            items.extend(self.fetch_batch_with(chunk, true).await?);
+        }
+        Ok(items)
+    }
+
+    async fn fetch_work_items_by_ids(&self, ids: &[i64]) -> Result<Vec<WorkItem>, ProviderError> {
+        let mut items = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(BATCH_LIMIT) {
+            items.extend(self.fetch_batch_with(chunk, true).await?);
+        }
+        Ok(items)
+    }
+
+    async fn fetch_work_item_edits(
+        &self,
+        ids: &[i64],
+        person: &ActivityPerson,
+        window: &poseidon_core::ActivityWindow,
+    ) -> Result<HashMap<i64, poseidon_core::ItemEdits>, ProviderError> {
+        use futures::stream::{self, StreamExt};
+        let results: Vec<(i64, Result<Option<poseidon_core::ItemEdits>, ProviderError>)> =
+            stream::iter(ids.iter().copied())
+                .map(|id| async move {
+                    let edits = self
+                        .fetch_work_item_updates(id)
+                        .await
+                        .map(|raw| crate::activity::classify_edits(&raw, person, window));
+                    (id, edits)
+                })
+                .buffer_unordered(UPDATES_PARALLELISM)
+                .collect()
+                .await;
+        let total = results.len();
+        let mut found = HashMap::new();
+        let mut failed = 0usize;
+        let mut first_err: Option<ProviderError> = None;
+        for (id, r) in results {
+            match r {
+                Ok(Some(e)) => {
+                    found.insert(id, e);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!(id, error = %e, "could not read work item history");
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        // A handful of unreadable items just have no evidence; if nothing could be read at all the
+        // caller needs to know, or the update would silently come back empty.
+        match first_err {
+            Some(e) if failed == total && total > 0 => Err(e),
+            _ => Ok(found),
+        }
     }
 
     async fn fetch_origin_area(&self, id: i64) -> Result<Option<String>, ProviderError> {
@@ -1574,6 +1697,110 @@ fn normalise_team_members(raw: TeamMembersResponse) -> Vec<TeamMember> {
 
 /// Minimal shape of the work-item revisions response - just the area path of each
 /// revision (we read the first one, the creation revision).
+/// The per-edit history response (`wit/workItems/{id}/updates`): one entry per edit, with who made
+/// it and, for every field it changed, the old and new value.
+#[derive(Debug, Deserialize)]
+struct UpdatesResponse {
+    #[serde(default)]
+    value: Vec<UpdateItem>,
+}
+#[derive(Debug, Deserialize)]
+struct UpdateItem {
+    #[serde(default)]
+    rev: Option<i64>,
+    #[serde(rename = "revisedBy", default)]
+    revised_by: Option<UpdateIdentity>,
+    /// When the edit happened. Azure DevOps reports `9999-01-01` here for the item's CURRENT
+    /// revision, so [`map_updates`] prefers the `System.ChangedDate` the edit itself recorded.
+    #[serde(rename = "revisedDate", default)]
+    revised_date: Option<String>,
+    #[serde(default)]
+    fields: HashMap<String, UpdateFieldDelta>,
+    /// `{added, removed, updated}` link changes, when the edit touched links.
+    #[serde(default)]
+    relations: Option<serde_json::Value>,
+}
+#[derive(Debug, Deserialize)]
+struct UpdateIdentity {
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+    #[serde(rename = "uniqueName", default)]
+    unique_name: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct UpdateFieldDelta {
+    #[serde(rename = "oldValue", default)]
+    old_value: Option<serde_json::Value>,
+    #[serde(rename = "newValue", default)]
+    new_value: Option<serde_json::Value>,
+}
+
+/// Parse an Azure DevOps timestamp, rejecting the `9999-01-01` "still current" sentinel.
+fn parse_update_time(raw: &str) -> Option<DateTime<Utc>> {
+    use chrono::Datelike;
+    let t = DateTime::parse_from_rfc3339(raw.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    (t.year() < 9000).then_some(t)
+}
+
+/// Map Azure DevOps edit history to provider-agnostic [`crate::activity::RawUpdate`]s. An edit with
+/// no usable timestamp is dropped: without a time it cannot be placed in a window.
+fn map_updates(items: Vec<UpdateItem>) -> Vec<crate::activity::RawUpdate> {
+    items
+        .into_iter()
+        .filter_map(|u| {
+            let at = u
+                .fields
+                .get("System.ChangedDate")
+                .and_then(|d| d.new_value.as_ref())
+                .and_then(|v| v.as_str())
+                .and_then(parse_update_time)
+                .or_else(|| u.revised_date.as_deref().and_then(parse_update_time))?;
+            let mut fields_changed: Vec<String> = u.fields.keys().cloned().collect();
+            fields_changed.sort();
+            // A comment posted through the discussion API can raise the comment count without
+            // writing `System.History`, so a rising count is a comment too.
+            let count = |d: Option<&UpdateFieldDelta>, pick_new: bool| {
+                d.and_then(|d| if pick_new { &d.new_value } else { &d.old_value }.as_ref())
+                    .and_then(|v| v.as_i64())
+            };
+            let delta = u.fields.get("System.CommentCount");
+            if count(delta, true).unwrap_or(0) > count(delta, false).unwrap_or(0)
+                && !fields_changed.iter().any(|f| f == "System.History")
+            {
+                fields_changed.push("System.History".into());
+            }
+            let state_to = u
+                .fields
+                .get("System.State")
+                .and_then(|d| d.new_value.as_ref())
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let links_changed = u.relations.as_ref().is_some_and(|r| {
+                ["added", "removed", "updated"].iter().any(|k| {
+                    r.get(*k)
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                })
+            });
+            let who = u.revised_by.unwrap_or(UpdateIdentity {
+                display_name: None,
+                unique_name: None,
+            });
+            Some(crate::activity::RawUpdate {
+                at,
+                by_name: who.display_name.filter(|n| !n.trim().is_empty()),
+                by_unique: who.unique_name.filter(|n| !n.trim().is_empty()),
+                is_creation: u.rev == Some(1),
+                fields_changed,
+                state_to,
+                links_changed,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 struct RevisionsResponse {
     value: Vec<RevisionItem>,
@@ -3099,5 +3326,121 @@ mod link_roundtrip {
             "link lost in round-trip: {back}"
         );
         assert!(back.contains(">the pipeline</a>"), "link text lost: {back}");
+    }
+}
+
+#[cfg(test)]
+mod update_history_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use poseidon_core::{ActivityPerson, ActivityWindow};
+
+    /// The shape Azure DevOps really returns from `wit/workItems/{id}/updates`, trimmed to the parts
+    /// that matter: a creation by someone else, a board-grooming edit, a comment, a comment that only
+    /// raised the count, a link change by a colleague, and the current revision stamped `9999-01-01`.
+    const SAMPLE: &str = r#"{
+      "count": 6,
+      "value": [
+        { "rev": 1, "revisedBy": {"displayName": "Alex Author", "uniqueName": "alex.author@example.com"},
+          "revisedDate": "2026-11-16T08:50:00Z",
+          "fields": { "System.Title": {"newValue": "Nightly job hangs"},
+                      "System.ChangedDate": {"newValue": "2026-11-16T08:50:00Z"} } },
+        { "rev": 2, "revisedBy": {"displayName": "Sam Owner", "uniqueName": "sam.owner@example.com"},
+          "revisedDate": "2026-11-16T09:01:00Z",
+          "fields": { "System.Tags": {"newValue": "area:ssa"},
+                      "Microsoft.VSTS.Common.StackRank": {"oldValue": 1.0, "newValue": 2.0},
+                      "System.ChangedDate": {"newValue": "2026-11-16T09:01:00Z"} } },
+        { "rev": 3, "revisedBy": {"displayName": "Sam Owner", "uniqueName": "sam.owner@example.com"},
+          "revisedDate": "2026-11-16T13:16:00Z",
+          "fields": { "System.History": {"newValue": "<div>comment</div>"},
+                      "System.ChangedDate": {"newValue": "2026-11-16T13:16:00Z"} } },
+        { "rev": 4, "revisedBy": {"displayName": "Sam Owner", "uniqueName": "sam.owner@example.com"},
+          "revisedDate": "2026-11-16T14:08:00Z",
+          "fields": { "System.CommentCount": {"oldValue": 2, "newValue": 3},
+                      "System.ChangedDate": {"newValue": "2026-11-16T14:08:00Z"} } },
+        { "rev": 5, "revisedBy": {"displayName": "Pat Colleague", "uniqueName": "pat.colleague@example.com"},
+          "revisedDate": "2026-11-16T16:31:00Z", "fields": {},
+          "relations": { "added": [ { "rel": "System.LinkTypes.Related", "url": "x" } ] } },
+        { "rev": 6, "revisedBy": {"displayName": "Sam Owner", "uniqueName": "sam.owner@example.com"},
+          "revisedDate": "9999-01-01T00:00:00Z",
+          "fields": { "System.State": {"oldValue": "New", "newValue": "Active"},
+                      "System.ChangedDate": {"newValue": "2026-11-16T17:00:00Z"} } }
+      ]
+    }"#;
+
+    fn parsed() -> Vec<crate::activity::RawUpdate> {
+        map_updates(
+            serde_json::from_str::<UpdatesResponse>(SAMPLE)
+                .unwrap()
+                .value,
+        )
+    }
+
+    fn me() -> ActivityPerson {
+        ActivityPerson {
+            name: "Sam Owner".into(),
+            unique_name: Some("sam.owner@example.com".into()),
+        }
+    }
+
+    fn day() -> ActivityWindow {
+        ActivityWindow::new(
+            Utc.with_ymd_and_hms(2026, 11, 16, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 17, 0, 0, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn every_edit_is_mapped_with_its_author_time_and_creation_flag() {
+        let u = parsed();
+        assert_eq!(u.len(), 6);
+        assert!(u[0].is_creation && !u[1].is_creation);
+        assert_eq!(u[0].by_unique.as_deref(), Some("alex.author@example.com"));
+        assert_eq!(u[2].by_name.as_deref(), Some("Sam Owner"));
+    }
+
+    #[test]
+    fn the_current_revision_uses_the_changed_date_not_the_9999_sentinel() {
+        let last = parsed().pop().unwrap();
+        assert_eq!(
+            last.at,
+            Utc.with_ymd_and_hms(2026, 11, 16, 17, 0, 0).unwrap()
+        );
+        assert_eq!(last.state_to.as_deref(), Some("Active"));
+    }
+
+    #[test]
+    fn an_edit_with_no_usable_time_is_dropped_not_guessed() {
+        let json = r#"{"value":[{"rev":2,"revisedBy":{"displayName":"A"},"revisedDate":"9999-01-01T00:00:00Z","fields":{"System.Title":{"newValue":"x"}}}]}"#;
+        let r: UpdatesResponse = serde_json::from_str(json).unwrap();
+        assert!(map_updates(r.value).is_empty());
+    }
+
+    #[test]
+    fn a_rising_comment_count_is_a_comment_and_link_changes_are_flagged() {
+        let u = parsed();
+        assert!(u[3].fields_changed.iter().any(|f| f == "System.History"));
+        assert!(u[4].links_changed);
+        assert!(!u[2].links_changed);
+    }
+
+    #[test]
+    fn classifying_the_sample_credits_only_my_comments_and_state_change_not_my_board_grooming() {
+        let e = crate::activity::classify_edits(&parsed(), &me(), &day()).unwrap();
+        assert!(e.commented);
+        // Latest of my own substantive edits is the 17:00 state change; the 09:01 rank and tag edit
+        // and the colleague's link edit are not evidence.
+        assert_eq!(
+            e.last_edit,
+            Utc.with_ymd_and_hms(2026, 11, 16, 17, 0, 0).unwrap()
+        );
+        assert_eq!(e.created, None, "Allan created it, not me");
+        assert_eq!(e.closed, None, "moving to Active is not a closure");
+    }
+
+    #[test]
+    fn grooming_alone_yields_no_evidence() {
+        let groom: Vec<_> = parsed().into_iter().take(2).collect(); // creation by Allan + my rank/tag edit
+        assert_eq!(crate::activity::classify_edits(&groom, &me(), &day()), None);
     }
 }

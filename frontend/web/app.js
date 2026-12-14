@@ -4,7 +4,7 @@
 
 import {
   api, mode, capabilities, identity, getDevOwner, setDevOwner, getInstanceUrl, setInstanceUrl, getTeamScope, setTeamScope,
-  getPageSize, setPageSize, signIn, isInitialized, initialize, exportConfig, importConfig, windowAction, openExternal, saveDownload, revealDownload,
+  getPageSize, setPageSize, signIn, signInWithAzureCli, canSignInWithAzureCli,isInitialized, initialize, exportConfig, importConfig, windowAction, openExternal, saveDownload, revealDownload,
 } from './lib/api.js';
 import { el, clear, esc, ago, shortDate, toast } from './lib/dom.js';
 import { barChart, gauge, pieChart, lineChart } from './lib/charts.js';
@@ -19,6 +19,7 @@ import {
 } from './lib/recap-slides.js';
 import { aiQueue } from './lib/aiQueue.js';
 import { mountActivityBar } from './lib/activityBar.js';
+import { openActivitySummary } from './lib/activity-summary.js';
 
 const main = document.getElementById('main');
 
@@ -210,6 +211,15 @@ function showDeviceCodeModal(url, code) {
         el('button', { class: 'btn', onclick: hideDeviceCodeModal }, 'Close'),
       ]),
       el('div', { class: 'muted', style: 'margin-top:8px' }, 'This closes automatically when sign-in completes.'),
+      canSignInWithAzureCli() ? el('div', { class: 'muted', style: 'margin-top:8px' }, [
+        'Blocked by your organisation? ',
+        el('a', { class: 'link', href: '#', onclick: async (e) => {
+          e.preventDefault();
+          toast('Using the Azure CLI - a browser sign-in may open…');
+          try { await signInWithAzureCli(); }
+          catch (err) { toast(`Azure CLI sign-in failed: ${err?.message || err}`, true); }
+        } }, 'Use the Azure CLI instead'),
+      ]) : null,
     ]),
   ]);
   document.body.appendChild(overlay);
@@ -641,15 +651,22 @@ async function renderWorkItems() {
 
   const wrap = el('div', { class: 'view-fill' });
   wrap.appendChild(pageHead('Work Items', `${items.length} work items`,
-    el('button', {
-      class: 'btn btn-xs', title: 'Export the current filtered view (or your selection) to CSV - id, tags, suggestions, flags',
-      onclick: () => {
-        const sel = table ? table.getSelection() : [];
-        const rows = sel.length ? sel : (table && table.getVisibleRows ? table.getVisibleRows() : items);
-        if (!rows.length) { toast('Nothing to export.'); return; }
-        downloadBlob(new Blob([workItemsToCsv(rows, flagsOf)], { type: 'text/csv;charset=utf-8' }), 'work-items.csv');
-      },
-    }, '⭳ CSV')));
+    el('div', { class: 'row', style: 'gap:8px' }, [
+      el('button', {
+        class: 'btn btn-xs',
+        title: 'Draft a progress update from what the tracker records you doing since your last update',
+        onclick: () => openActivitySummary({ team: getTeamScope() || null }),
+      }, '✨ Summarize activity'),
+      el('button', {
+        class: 'btn btn-xs', title: 'Export the current filtered view (or your selection) to CSV - id, tags, suggestions, flags',
+        onclick: () => {
+          const sel = table ? table.getSelection() : [];
+          const rows = sel.length ? sel : (table && table.getVisibleRows ? table.getVisibleRows() : items);
+          if (!rows.length) { toast('Nothing to export.'); return; }
+          downloadBlob(new Blob([workItemsToCsv(rows, flagsOf)], { type: 'text/csv;charset=utf-8' }), 'work-items.csv');
+        },
+      }, '⭳ CSV'),
+    ])));
 
   // Show a Team column only in the "All teams" roll-up - redundant when the view
   // is already scoped to one team.
@@ -1536,11 +1553,11 @@ async function renderWorkItems() {
           g.hint ? el('span', { class: 'board-col-hint' }, g.hint) : null,
           el('button', {
             class: 'board-col-copy', type: 'button',
-            title: `Copy this column (${g.items.length} item${g.items.length === 1 ? '' : 's'}) as a bullet list`,
+            title: `Copy this column (${g.items.length} item${g.items.length === 1 ? '' : 's'}) as a bullet list - rich text for Teams / Outlook, markdown for plain-text editors`,
             'aria-label': `Copy ${g.key} as bullet points`,
             onclick: async (e) => {
               e.stopPropagation();
-              const ok = await copyText(columnBullets(g.items));
+              const ok = await copyRich(columnBulletsHtml(g.items), columnBullets(g.items));
               toast(ok ? `Copied ${g.items.length} item${g.items.length === 1 ? '' : 's'} from "${g.key}" as bullets`
                 : 'Could not copy to the clipboard', !ok);
             },
@@ -1869,6 +1886,46 @@ function columnBullets(items) {
     const ref = it.url ? `[#${it.id}](${it.url})` : `#${it.id}`;
     return `- ${ref} ${it.work_item_type ? it.work_item_type + ': ' : ''}${it.title || ''}`;
   }).join('\n');
+}
+
+// The same list as real HTML (`<ul>` + `<a>` links). Teams, Outlook and Word turn a
+// text/html clipboard into proper bullets with clickable links; markdown pastes there as
+// literal `- [#1](url)` text.
+function columnBulletsHtml(items) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const lis = items.map((it) => {
+    const ref = it.url ? `<a href="${esc(it.url)}">#${esc(it.id)}</a>` : `#${esc(it.id)}`;
+    return `<li>${ref} ${it.work_item_type ? esc(it.work_item_type) + ': ' : ''}${esc(it.title || '')}</li>`;
+  });
+  return `<ul>${lis.join('')}</ul>`;
+}
+
+// Copy `html` as rich text with `text` as the plain-text flavour, so rich targets (Teams)
+// get bullets + links and plain-text targets (markdown editors) still get `text`.
+async function copyRich(html, text) {
+  try {
+    if (navigator.clipboard && window.ClipboardItem) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      })]);
+      return true;
+    }
+  } catch { /* fall through to the selection-based copy */ }
+  try {
+    const box = el('div', { style: 'position:fixed;left:-9999px;top:0;white-space:pre-wrap', contenteditable: 'true' });
+    box.innerHTML = html;
+    document.body.appendChild(box);
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const ok = document.execCommand('copy');
+    sel.removeAllRanges();
+    box.remove();
+    return ok || copyText(text);
+  } catch { return copyText(text); }
 }
 
 async function copyText(text) {

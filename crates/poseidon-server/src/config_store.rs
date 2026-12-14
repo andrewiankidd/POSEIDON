@@ -216,6 +216,15 @@ impl ConfigStore {
         Ok(stored)
     }
 
+    /// Replace the owner's activity-update style, trimmed and capped. Returns what was stored.
+    pub async fn set_activity_style(&self, owner: &str, style: &str) -> anyhow::Result<String> {
+        let clean = poseidon_core::sanitize_activity_style(style);
+        let stored = clean.clone();
+        self.update(owner, move |c| c.activity_style = clean)
+            .await?;
+        Ok(stored)
+    }
+
     /// Replace the owner's people profiles (timezone + leave), validated. Returns what was
     /// actually stored so the caller can show what survived validation.
     pub async fn set_people(

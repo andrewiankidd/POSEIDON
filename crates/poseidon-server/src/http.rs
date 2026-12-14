@@ -145,6 +145,12 @@ pub fn router(service: SharedService, static_dir: &Path) -> Router {
         .route("/api/client-error", post(log_client_error))
         .route("/api/poll", post(poll))
         .route("/api/ai/status", get(ai_status))
+        .route("/api/activity/summary", post(activity_summary))
+        .route("/api/activity/used", post(activity_mark_used))
+        .route(
+            "/api/activity/style",
+            get(activity_style).put(update_activity_style),
+        )
         .route("/api/recap/summaries", post(recap_summaries))
         .route("/api/recap/groupings", post(recap_groupings))
         .route("/api/recap/settings", put(update_recap_settings))
@@ -588,6 +594,45 @@ async fn recap_summaries(svc: Scoped, Json(body): Json<RecapSummariesBody>) -> A
         .await
         .map_err(err500)?;
     Ok(Json(serde_json::to_value(result).map_err(err500)?))
+}
+
+/// Draft a progress update for one person from their tracker activity in a window →
+/// `{ draft, ai_available, events, counts, unsupported_citations, notes, window, .. }`. Read-only:
+/// nothing is written to the tracker, and the "last update" marker only moves via
+/// [`activity_mark_used`].
+async fn activity_summary(
+    svc: Scoped,
+    Json(body): Json<crate::service::ActivitySummaryRequest>,
+) -> ApiResult {
+    let result = svc.activity_summary(body).await.map_err(err500)?;
+    Ok(Json(serde_json::to_value(result).map_err(err500)?))
+}
+
+/// Record that an update was posted now, so the next summary starts from here → `{ at }`.
+async fn activity_mark_used(svc: Scoped) -> ApiResult {
+    let at = svc.mark_activity_update_used().await.map_err(err500)?;
+    Ok(Json(serde_json::json!({ "at": at })))
+}
+
+#[derive(serde::Deserialize)]
+struct ActivityStyleBody {
+    #[serde(default)]
+    style: String,
+}
+
+/// The owner's saved progress-update style → `{ style }` (empty when none saved).
+async fn activity_style(svc: Scoped) -> ApiResult {
+    let style = svc.activity_style().await.map_err(err500)?;
+    Ok(Json(serde_json::json!({ "style": style })))
+}
+
+/// Save (or, when empty, clear) the owner's progress-update style → `{ style }` as stored.
+async fn update_activity_style(svc: Scoped, Json(body): Json<ActivityStyleBody>) -> ApiResult {
+    let style = svc
+        .update_activity_style(&body.style)
+        .await
+        .map_err(err500)?;
+    Ok(Json(serde_json::json!({ "style": style })))
 }
 
 #[derive(serde::Deserialize)]

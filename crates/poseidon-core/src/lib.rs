@@ -20,6 +20,7 @@
 //! provider crate's problem, not the domain's. New providers normalise *into*
 //! these shapes.
 
+mod activity;
 mod ai_activity;
 mod board;
 mod capacity;
@@ -37,6 +38,10 @@ mod report_spec;
 mod signals;
 mod work_item;
 
+pub use activity::{
+    ActivityEvent, ActivityKind, ActivityPerson, ActivitySource, ActivityWindow, ItemEdits,
+    DEFAULT_ACTIVITY_WINDOW_HOURS, MAX_ACTIVITY_WINDOW_DAYS,
+};
 pub use ai_activity::{AiActivityRecord, AiFieldDraft};
 pub use board::{Board, BoardColumn, ColumnKind, TeamBoards};
 pub use capacity::{
@@ -46,9 +51,10 @@ pub use capacity::{
 };
 pub use catalog::{canonical_product_slug, repo_product_map, CatalogEntity};
 pub use config::{
-    parse_duration, AzureDevOpsAuth, CatalogConfig, CatalogFieldMap, DoctorConfig, PipelineRules,
-    PoseidonConfig, PrRules, ProviderKind, RecapSettings, RecapTheme, RuleSet, ServerConfig,
-    StaleRule, TagAlias, TagKeywords, TeamConfig, UserConfig, MAX_RECAP_LOGO_BYTES,
+    parse_duration, sanitize_activity_style, AzureDevOpsAuth, CatalogConfig, CatalogFieldMap,
+    DoctorConfig, PipelineRules, PoseidonConfig, PrRules, ProviderKind, RecapSettings, RecapTheme,
+    RuleSet, ServerConfig, StaleRule, TagAlias, TagKeywords, TeamConfig, UserConfig,
+    MAX_ACTIVITY_STYLE_CHARS, MAX_RECAP_LOGO_BYTES,
 };
 pub use config_bundle::{BundleMeta, ConfigBundle, CONFIG_BUNDLE_SCHEMA};
 pub use editable_field::{EditableField, FieldChange, FieldKind};

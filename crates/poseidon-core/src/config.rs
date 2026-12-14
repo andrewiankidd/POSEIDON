@@ -42,6 +42,23 @@ pub struct UserConfig {
     /// secret). Empty until the owner sets it up.
     #[serde(skip_serializing_if = "crate::TeamsConnector::is_empty")]
     pub teams_connector: crate::TeamsConnector,
+    /// The layout and rules this owner wants their drafted progress update to follow
+    /// (free text sent to the model). Empty = the built-in default style.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub activity_style: String,
+}
+
+/// Longest accepted activity-update style, in characters. It goes into every prompt, so
+/// it is capped rather than trusted.
+pub const MAX_ACTIVITY_STYLE_CHARS: usize = 4_000;
+
+/// Trim a style and cap it at [`MAX_ACTIVITY_STYLE_CHARS`] (on a char boundary).
+pub fn sanitize_activity_style(style: &str) -> String {
+    style
+        .trim()
+        .chars()
+        .take(MAX_ACTIVITY_STYLE_CHARS)
+        .collect()
 }
 
 /// Largest accepted branding logo, as a data URL (the encoded string, not the pixels).
@@ -863,6 +880,38 @@ mod tests {
         let legacy: UserConfig =
             serde_json::from_value(serde_json::json!({ "poll_all_teams": true })).unwrap();
         assert!(legacy.recap.is_empty());
+    }
+
+    #[test]
+    fn activity_style_is_trimmed_capped_and_omitted_when_empty() {
+        assert_eq!(
+            sanitize_activity_style("  Progress:\n- a  "),
+            "Progress:\n- a"
+        );
+        let long = "x".repeat(MAX_ACTIVITY_STYLE_CHARS + 50);
+        assert_eq!(
+            sanitize_activity_style(&long).chars().count(),
+            MAX_ACTIVITY_STYLE_CHARS
+        );
+        // Multi-byte text is cut on a char boundary, never mid-character.
+        let wide = "é".repeat(MAX_ACTIVITY_STYLE_CHARS + 1);
+        assert_eq!(
+            sanitize_activity_style(&wide).chars().count(),
+            MAX_ACTIVITY_STYLE_CHARS
+        );
+        // An owner who never set one carries no key, and an older stored config still loads.
+        assert!(serde_json::to_value(UserConfig::default())
+            .unwrap()
+            .get("activity_style")
+            .is_none());
+        let cfg = UserConfig {
+            activity_style: "Progress:".into(),
+            ..Default::default()
+        };
+        let back: UserConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(back.activity_style, "Progress:");
+        let legacy: UserConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.activity_style.is_empty());
     }
 
     #[test]

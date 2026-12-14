@@ -305,6 +305,13 @@ per provider.
   app runs a native device-code OAuth flow built into the server (no `az` CLI, no
   extra binary in the image). On a hosted instance each owner's session is
   isolated on the data volume, so users never share a token cache.
+- **Azure CLI fallback (desktop / standalone only)** - some tenants block the
+  device-code flow with Conditional Access. If there's no usable device-code
+  session, POSEIDON reuses the Azure CLI's login (`az account get-access-token`),
+  so an existing `az login` just works; the device-code dialog also offers **Use
+  the Azure CLI instead**, which runs `az login` if needed. This is never used on a
+  hosted instance - the CLI's `~/.azure` cache is machine-global, so a hosted owner
+  must use device code or a PAT.
 - **Headless / CI (PAT)** - config names the *environment variable* that holds a
   Personal Access Token (default `POSEIDON_AZURE_PAT`), never the token itself;
   your secret manager or shell sets it. Read-only scopes are enough for polling:

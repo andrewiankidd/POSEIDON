@@ -342,6 +342,31 @@ function team() {
   return getTeamScope() || null;
 }
 
+/** Canned, fictional activity for the public demo (it has no tracker or model). */
+function demoActivitySummary(req) {
+  const now = Date.now();
+  const at = (h) => new Date(now - h * 3600 * 1000).toISOString();
+  const events = [
+    { at: at(3), kind: 'work_item_changed', provider: 'demo', team: 'Demo', ref_id: 101, title: 'Roll the cache out to staging', url: 'https://example.test/wi/101', linked_work_items: [] },
+    { at: at(5), kind: 'pr_authored', provider: 'demo', team: 'Demo', ref_id: 9001, title: 'Pull cached base images', url: 'https://example.test/pr/9001', linked_work_items: [101] },
+  ];
+  const window = { since: at(24), until: at(0) };
+  const base = { person: req.person, window, events, ai_available: true, unsupported_citations: [],
+    notes: ['This is sample data from the public demo.'],
+    counts: { work_items: 1, pull_requests: 1, unlinked_pull_requests: 0, commits: 0, dropped_work_items: 0, claude_sessions: 0 } };
+  if (req.prompt_only) {
+    return Promise.resolve({ ...base, draft: null, prompt: ['PERSON: ' + req.person.name, '(sample prompt)'].join('\n') });
+  }
+  const draft = [
+    'Progress:',
+    '',
+    'Cost/Efficiency: base images now pull from the shared cache',
+    'User Story 101 Roll the cache out to staging https://example.test/wi/101',
+    'Pull request 9001: Pull cached base images https://example.test/pr/9001',
+  ].join('\n');
+  return Promise.resolve({ ...base, draft });
+}
+
 export const api = {
   /** Liveness + build stamp - { status, service, version }. The version lets a
    *  long-open tab detect a redeploy and offer a reload. */
@@ -545,6 +570,26 @@ export const api = {
       body: { team, reference, improve: !!improve, fields: fields || [] },
       invokeCmd: 'draft_work_item_field',
       invokeArgs: { id, team, reference, improve: !!improve, fields: fields || [] },
+    }),
+  /** Draft a progress update for one person from their tracker activity in a window.
+   *  → { draft, ai_available, events, counts, unsupported_citations, notes, window, prompt }.
+   *  Read-only; `prompt_only` returns the prompt without calling a model. */
+  activitySummary: (req) =>
+    isDemo() ? demoActivitySummary(req) : request('/activity/summary', {
+      method: 'POST', body: req, invokeCmd: 'activity_summary', invokeArgs: { request: req },
+    }),
+  /** Record that an update was posted now, so the next summary starts from here. */
+  activityMarkUsed: () =>
+    isDemo() ? Promise.resolve({ at: new Date().toISOString() }) : request('/activity/used', {
+      method: 'POST', invokeCmd: 'activity_mark_used',
+    }),
+  /** The owner's saved progress-update style → { style } (empty = none saved). */
+  activityStyle: () =>
+    isDemo() ? Promise.resolve({ style: '' }) : request('/activity/style', { invokeCmd: 'activity_style_get' }),
+  /** Save (empty clears) the progress-update style → { style } as stored. */
+  setActivityStyle: (style) =>
+    isDemo() ? Promise.resolve({ style: String(style || '').trim() }) : request('/activity/style', {
+      method: 'PUT', body: { style }, invokeCmd: 'activity_style_set', invokeArgs: { style },
     }),
   /** AI-written blurbs for the Recap deck's area slides → { summaries: { area: text } }.
    *  An area missing from the map means "keep the placeholder" (no online model, or it
@@ -790,6 +835,19 @@ export async function signIn(onCode) {
     if (st.state === 'failed') throw new Error(st.error || 'Sign-in did not complete');
   }
   throw new Error('Sign-in timed out - the device code expired before you finished.');
+}
+
+/** Whether the "Use Azure CLI" sign-in option exists: only on the standalone
+ *  desktop app, where the Azure CLI's login is the user's own. */
+export function canSignInWithAzureCli() {
+  return !isDemo() && mode() === 'desktop';
+}
+
+/** Sign in by reusing the Azure CLI's login (runs `az login` in the browser if
+ *  needed) - the fallback when device code is blocked by the tenant. Resolves
+ *  with the refreshed auth status. Desktop only. */
+export async function signInWithAzureCli() {
+  return tauriInvoke('sign_in_azure_cli', {});
 }
 
 /** Whether the desktop shell's local runtime is set up. On first run the store +

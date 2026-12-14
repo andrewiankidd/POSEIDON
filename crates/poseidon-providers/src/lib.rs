@@ -10,6 +10,7 @@
 //! pure functions in [`azure`] so it can be unit-tested against sample
 //! payloads without a network round-trip.
 
+pub mod activity;
 pub mod azure;
 pub mod catalog;
 pub mod github;
@@ -21,8 +22,8 @@ pub mod teams;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use poseidon_core::{
-    EditableField, FieldChange, Pipeline, PipelineRun, ProviderKind, PullRequest, TeamConfig,
-    WorkItem, WorkItemUpdate,
+    ActivityPerson, EditableField, FieldChange, Pipeline, PipelineRun, ProviderKind, PullRequest,
+    TeamConfig, WorkItem, WorkItemUpdate,
 };
 
 /// Errors a provider can surface. Deliberately coarse - a poll only reads, so
@@ -125,6 +126,44 @@ pub trait Provider: Send + Sync {
         &self,
         _since: DateTime<Utc>,
     ) -> Result<Vec<poseidon_core::CommitActivity>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    /// Candidate work items `person` has edited at some point, among those changed at or after
+    /// `since`, across the project - NOT limited to the team's polled area, because escalation
+    /// work lands anywhere. Powers the activity summary.
+    ///
+    /// These are CANDIDATES, not evidence: assignment and recorded creation are deliberately not
+    /// used to find them, and an item that comes back may have been last edited by the person long
+    /// before `since`. The caller must confirm with [`Provider::fetch_work_item_edits`] before
+    /// reporting any of them. Default: none - a provider that cannot answer "what did this person
+    /// touch" returns an empty list and the summary falls back to what is already stored.
+    async fn fetch_work_items_touched_by(
+        &self,
+        _person: &ActivityPerson,
+        _since: DateTime<Utc>,
+    ) -> Result<Vec<WorkItem>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    /// What `person` themselves did to each of `ids` inside `window`, from the tracker's per-edit
+    /// history. The map holds an entry ONLY for items where the person made a substantive edit in
+    /// the window (see [`activity::classify_edits`]); an id absent from the map means "no evidence"
+    /// (nothing by them, only grooming, or the item could not be read). Default: empty, so a
+    /// provider without edit history reports no work-item evidence rather than guessing.
+    async fn fetch_work_item_edits(
+        &self,
+        _ids: &[i64],
+        _person: &ActivityPerson,
+        _window: &poseidon_core::ActivityWindow,
+    ) -> Result<std::collections::HashMap<i64, poseidon_core::ItemEdits>, ProviderError> {
+        Ok(std::collections::HashMap::new())
+    }
+
+    /// Work items by id, normalised. Ids that no longer exist or are not readable are skipped
+    /// rather than failing the call. Used to pull in items a person's sessions or pull requests
+    /// refer to but the tracker does not record them touching. Default: none.
+    async fn fetch_work_items_by_ids(&self, _ids: &[i64]) -> Result<Vec<WorkItem>, ProviderError> {
         Ok(Vec::new())
     }
 

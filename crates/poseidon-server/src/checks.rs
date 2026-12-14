@@ -346,9 +346,9 @@ impl Check for TeamCheckReconciler {
 }
 
 /// Verifies POSEIDON can obtain a provider credential for one team -
-/// either a configured PAT, or (for Azure DevOps) a token brokered by the Azure
-/// CLI for the team's tenant. Failure is Critical: without it, that team's poll
-/// can't run.
+/// either a configured PAT, or (for Azure DevOps) a device-code session, or - on a
+/// standalone install - the Azure CLI's login. Failure is Critical: without it,
+/// that team's poll can't run.
 ///
 /// The fix is interactive (device-code sign-in), so it's surfaced to the UI via
 /// `fix_action = "sign-in"` rather than a server-side auto-fix.
@@ -359,6 +359,9 @@ pub struct AzureDevOpsAccessCheck {
     /// The owner's device-code token cache file, so the probe reads the same
     /// session the owner signs in to.
     token_path: std::path::PathBuf,
+    /// Whether the Azure CLI's login may stand in for a device-code session
+    /// (standalone `default` owner only).
+    allow_az_cli: bool,
     /// A stub/demo provider needs no credential, so the check is a no-op pass.
     stub: bool,
     /// GitHub / GitLab read public repos anonymously - no sign-in required, so
@@ -370,7 +373,11 @@ pub struct AzureDevOpsAccessCheck {
 }
 
 impl AzureDevOpsAccessCheck {
-    pub fn from_team(team: &TeamConfig, token_path: std::path::PathBuf) -> Self {
+    pub fn from_team(
+        team: &TeamConfig,
+        token_path: std::path::PathBuf,
+        allow_az_cli: bool,
+    ) -> Self {
         use poseidon_core::ProviderKind;
         let (anon_ok, provider_label) = match team.provider {
             ProviderKind::Stub => (false, "Demo"),
@@ -383,6 +390,7 @@ impl AzureDevOpsAccessCheck {
             tenant: team.tenant.clone(),
             pat_env: team.auth.pat_env.clone(),
             token_path,
+            allow_az_cli,
             stub: matches!(team.provider, ProviderKind::Stub),
             anon_ok,
             provider_label,
@@ -435,10 +443,22 @@ impl Check for AzureDevOpsAccessCheck {
         if self.anon_ok {
             return CheckResult::ok("Public repo - anonymous read, no sign-in needed");
         }
-        // Otherwise the credential comes from the device-code session - actually
-        // acquiring a token (refreshing if needed) is the real check.
-        match crate::service::acquire_cached_token(&self.token_path, self.tenant.as_deref()).await {
-            Ok(_) => CheckResult::ok("Signed in with Azure (device code)"),
+        // Otherwise the credential comes from the device-code session, or the Azure
+        // CLI's login when allowed - actually acquiring a token (refreshing if
+        // needed) is the real check.
+        match crate::service::acquire_token_chain(
+            &self.token_path,
+            self.tenant.as_deref(),
+            self.allow_az_cli,
+        )
+        .await
+        {
+            Ok((_, crate::service::TokenSource::DeviceCode)) => {
+                CheckResult::ok("Signed in with Azure (device code)")
+            }
+            Ok((_, crate::service::TokenSource::AzureCli)) => {
+                CheckResult::ok("Signed in via the Azure CLI")
+            }
             Err(e) => CheckResult::failed(format!("no valid credential - {e}")),
         }
     }

@@ -208,7 +208,9 @@ pub struct Service {
     audit_jobs: Arc<std::sync::Mutex<HashMap<String, AuditState>>>,
 }
 
+mod activity;
 mod teams;
+pub use activity::{ActivityCounts, ActivitySummary, ActivitySummaryRequest, SessionDigestInput};
 pub use teams::{TeamsRefresh, TeamsStatus};
 
 /// State of an owner's web (hosted) device-code sign-in. Backs `GET /api/sign-in`.
@@ -721,12 +723,18 @@ impl Service {
         dir.join("oauth-token.json")
     }
 
-    /// Acquire an Azure DevOps access token from this owner's cached device-code
-    /// session, silently refreshing when it's near expiry. `Err` (surfaced as "not
-    /// signed in") when there's no usable session - the caller then falls back to a
-    /// PAT or prompts a fresh sign-in.
-    async fn acquire_token(&self, tenant: Option<&str>) -> Result<String, String> {
-        acquire_cached_token(&self.token_path(), tenant).await
+    /// Whether this owner may borrow the machine's Azure CLI login: only the
+    /// standalone/desktop `default` owner (see [`acquire_token_chain`]).
+    fn allow_az_cli(&self) -> bool {
+        self.owner == DEFAULT_OWNER
+    }
+
+    /// Acquire an Azure DevOps access token: this owner's cached device-code
+    /// session (silently refreshed near expiry), else - for the `default` owner -
+    /// the Azure CLI's login. `Err` (surfaced as "not signed in") when neither is
+    /// usable - the caller then falls back to a PAT or prompts a fresh sign-in.
+    async fn acquire_token(&self, tenant: Option<&str>) -> Result<(String, TokenSource), String> {
+        acquire_token_chain(&self.token_path(), tenant, self.allow_az_cli()).await
     }
 
     /// A view of this service scoped to a different owner - built per request
@@ -1522,18 +1530,13 @@ impl Service {
 
     /// Resolve how a team authenticates, in priority order:
     /// 1. A Personal Access Token in the team's configured env var, if set.
-    /// 2. Otherwise (single-tenant / standalone ONLY) a token brokered by the
-    ///    Azure CLI (`az account get-access-token`) - the user's existing
-    ///    `az login`, no PAT or app registration.
-    ///
-    /// **The `az` fallback is per-owner isolated.** The Azure CLI credential
-    /// cache is normally `~/.azure` - a single machine-global store, unsafe to
-    /// share across users in a hosted container (one `az login` clobbers another,
-    /// a poll could mint a token as the WRONG user). We sidestep that by giving
-    /// each hosted owner its own `AZURE_CONFIG_DIR` on the data volume (see
-    /// [`Self::az_config_dir`]); the `default` (standalone) owner keeps using the
-    /// machine `~/.azure`. So device-code sign-in works for every owner, each
-    /// against its own token cache - no cross-tenant leak.
+    /// 2. This owner's native device-code session (per-owner token file on the
+    ///    data volume, so hosted owners never share tokens).
+    /// 3. Standalone/desktop (`default` owner) ONLY: the Azure CLI's login
+    ///    (`az account get-access-token`), for tenants whose Conditional Access
+    ///    blocks the device-code flow. The CLI's `~/.azure` cache is machine-global,
+    ///    so a hosted owner must never use it (it could mint a token as the WRONG
+    ///    user) - see [`acquire_token_chain`].
     ///
     /// Returns an error string (surfaced as a "not signed in" poll error and the
     /// UI's sign-in prompt) when no usable credential is available.
@@ -1544,7 +1547,7 @@ impl Service {
             }
         }
         match self.acquire_token(team.tenant.as_deref()).await {
-            Ok(token) => Ok(Credential::Bearer(token)),
+            Ok((token, _)) => Ok(Credential::Bearer(token)),
             Err(e) => Err(format!(
                 "not signed in - set ${} or sign in with Azure ({e})",
                 team.auth.pat_env
@@ -1599,6 +1602,7 @@ impl Service {
                     checks.push(Arc::new(AzureDevOpsAccessCheck::from_team(
                         team,
                         self.token_path(),
+                        self.allow_az_cli(),
                     )));
                 }
                 // A key whose team no longer exists is skipped - the reconciler
@@ -1662,18 +1666,22 @@ impl Service {
             }
         }
         // No PAT: probe this owner's cached device-code session (refreshing if
-        // needed). A signed-in owner's token lives in their per-owner cache file.
+        // needed), then - default owner only - the Azure CLI login.
         let tenant = self.primary_tenant().await;
         match self.acquire_token(tenant.as_deref()).await {
-            Ok(_) => {
+            Ok((_, source)) => {
+                let (method, message) = match source {
+                    TokenSource::DeviceCode => ("oauth", "Signed in with Azure (device code)."),
+                    TokenSource::AzureCli => ("azure-cli", "Signed in via the Azure CLI."),
+                };
                 info!(
                     tenant = tenant.as_deref().unwrap_or("<default>"),
-                    "auth check: signed in via Azure device code"
+                    method, "auth check: signed in"
                 );
                 AuthStatus {
                     signed_in: true,
-                    method: Some("oauth".into()),
-                    message: "Signed in with Azure (device code).".into(),
+                    method: Some(method.into()),
+                    message: message.into(),
                 }
             }
             Err(e) => {
@@ -1723,6 +1731,7 @@ impl Service {
         let device_code = start.device_code;
         let mut wait = start.interval.max(1);
         let expires_in = start.expires_in.max(60);
+        let az_fallback = self.allow_az_cli();
         tokio::spawn(async move {
             let deadline = Utc::now() + chrono::Duration::seconds(expires_in as i64);
             let state = loop {
@@ -1751,10 +1760,43 @@ impl Service {
                     }
                 }
             };
+            // Device code failed or expired (e.g. blocked by Conditional Access):
+            // fall back to the Azure CLI's login when that's allowed and usable.
+            let state = match state {
+                SigninState::Failed { error } if az_fallback => {
+                    match crate::azcli::token(tenant.as_deref()).await {
+                        Ok(_) => {
+                            info!(owner = %owner, "device-code sign-in failed ({error}); using the Azure CLI login");
+                            SigninState::Done
+                        }
+                        Err(_) => SigninState::Failed { error },
+                    }
+                }
+                other => other,
+            };
             signins.lock().unwrap().insert(owner, state);
         });
 
         Ok(prompt)
+    }
+
+    /// Sign in by reusing the Azure CLI's login (standalone/desktop `default`
+    /// owner only): the next-least-friction option when device code is blocked.
+    /// Uses the CLI's existing session if it has one, otherwise runs `az login`
+    /// (a browser sign-in). Also resolves any pending device-code prompt.
+    pub async fn sign_in_azure_cli(&self) -> Result<AuthStatus, String> {
+        if !self.allow_az_cli() {
+            return Err("the Azure CLI sign-in is only available on a standalone install".into());
+        }
+        let tenant = self.primary_tenant().await;
+        if crate::azcli::token(tenant.as_deref()).await.is_err() {
+            crate::azcli::login(tenant.as_deref()).await?;
+        }
+        self.signins
+            .lock()
+            .unwrap()
+            .insert(self.owner.clone(), SigninState::Done);
+        Ok(self.auth_status().await)
     }
 
     /// The current web device-code sign-in state for this owner (Idle if none was
@@ -3790,6 +3832,53 @@ fn read_cached_token(path: &std::path::Path) -> Option<CachedToken> {
 fn write_cached_token(path: &std::path::Path, token: &CachedToken) {
     if let Ok(json) = serde_json::to_vec_pretty(token) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+/// How a bearer token was obtained (surfaced as `AuthStatus::method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenSource {
+    /// POSEIDON's own device-code session.
+    DeviceCode,
+    /// Borrowed from the Azure CLI's login (default owner only).
+    AzureCli,
+}
+
+/// Acquire a bearer token, least-friction first: POSEIDON's own device-code
+/// session, then - only when `allow_az_cli` (the standalone `default` owner; the
+/// CLI's `~/.azure` is machine-global, never safe for a hosted owner) - the Azure
+/// CLI's login. This is what keeps sign-in working where Conditional Access blocks
+/// the device-code flow but `az login` still works.
+pub(crate) async fn acquire_token_chain(
+    path: &std::path::Path,
+    tenant: Option<&str>,
+    allow_az_cli: bool,
+) -> Result<(String, TokenSource), String> {
+    let device_err = match acquire_cached_token(path, tenant).await {
+        Ok(t) => return Ok((t, TokenSource::DeviceCode)),
+        Err(e) => e,
+    };
+    if !allow_az_cli {
+        return Err(device_err);
+    }
+    match crate::azcli::token(tenant).await {
+        Ok(t) => Ok((t, TokenSource::AzureCli)),
+        Err(az_err) => Err(format!("{device_err}; {az_err}")),
+    }
+}
+
+#[cfg(test)]
+mod az_chain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hosted_owner_never_falls_back_to_the_azure_cli() {
+        let dir = std::env::temp_dir().join("poseidon-az-chain-test-no-session");
+        let err = acquire_token_chain(&dir.join("oauth-token.json"), None, false)
+            .await
+            .unwrap_err();
+        // Only the device-code error - the az CLI was never consulted.
+        assert_eq!(err, "no Azure session - sign in");
     }
 }
 

@@ -127,12 +127,13 @@ CLI / unauthenticated local), the owner falls back to `DEFAULT_OWNER` (`"default
 telemetry) come from **env vars**; there is no config file, and a fresh owner
 (including `default`) starts empty - configured via the UI or `config import`.
 The ADO credential is resolved per-owner (`Service::resolve_credential`): a team
-PAT (env) wins if set, else the Azure CLI. `az` is made multi-user-safe by
-per-owner isolation - each owner gets its own `AZURE_CONFIG_DIR` under
-`<data>/az-sessions/<owner>/` (the `default` owner uses the machine `~/.azure`),
-so hosted users can device-code sign in from the web without sharing a token
-cache. A shared PAT / service credential is still supported (and takes
-precedence). Don't remove owner scoping "because standalone only uses default" -
+PAT (env) wins if set, else the owner's native device-code session (token cached
+per owner under `<data>/az-sessions/<owner>/oauth-token.json`, so hosted users
+never share tokens), else - **`default` owner only** - the Azure CLI's login
+(`azcli.rs`, for tenants whose Conditional Access blocks device code). The CLI's
+`~/.azure` cache is machine-global, so a hosted owner must never fall back to it
+(`acquire_token_chain`). A shared PAT / service credential is still supported (and
+takes precedence). Don't remove owner scoping "because standalone only uses default" -
 it's what makes the hosted instance multi-user.
 
 ## Active conventions

@@ -16,6 +16,7 @@ publish = false
 # `TagSuggestion` chips the keyword suggester already populates.
 [dependencies]
 poseidon-core = { workspace = true }
+chrono = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 serde = { workspace = true }

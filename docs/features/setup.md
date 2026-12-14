@@ -88,9 +88,11 @@ required; area path, tenant, the token env var, and the members override are opt
 
 ### Signing in
 
-- **Azure DevOps** authenticates with the Azure CLI **device-code** flow: it shows
-  a code + URL, you complete the sign-in in your browser, and the token is brokered
-  by `az` (no `localhost` listener, so it works on locked-down corporate networks).
+- **Azure DevOps** authenticates with a native **device-code** flow: it shows
+  a code + URL and you complete the sign-in in your browser (no `localhost`
+  listener, so it works on most corporate networks). If your organisation blocks
+  device code, the desktop app falls back to your existing Azure CLI login (`az
+  login`) - or click **Use the Azure CLI instead** in the sign-in dialog.
   Alternatively a read-only PAT can be supplied via the team's **Token env var**
   (Work Items Read + Build Read is enough - don't grant more).
 - **GitHub / GitLab** read **public** repos with no sign-in at all - leave the
@@ -192,8 +194,9 @@ instance, a new tenant) with `poseidon config import <bundle>.poseidon.import.ya
   the team's **Token env var** (Azure DevOps defaults to `POSEIDON_AZURE_PAT`),
   never stored in config or the DB, never sent to the browser. Public GitHub /
   GitLab teams need no token at all.
-- **Auth token** - an Azure DevOps device-code sign-in is brokered by `az`;
-  POSEIDON never persists it.
+- **Auth token** - an Azure DevOps device-code session is cached per owner on the
+  data volume (never the DB); an Azure CLI login is borrowed live and held only in
+  memory.
 
 ## See also
 

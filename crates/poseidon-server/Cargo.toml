@@ -27,6 +27,7 @@ poseidon-providers = { workspace = true }
 poseidon-store = { workspace = true }
 poseidon-doctor = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }

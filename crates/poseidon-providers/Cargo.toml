@@ -24,6 +24,7 @@ percent-encoding = "2"
 htmd = "0.5"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 tokio = { workspace = true }
+futures = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -21,7 +21,7 @@ mod banner;
 use std::sync::Arc;
 
 use anyhow::Context;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 use poseidon_core::Severity;
 use poseidon_paths::Paths;
@@ -83,13 +83,53 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCmd,
     },
+    /// Draft a progress update for one person from their tracker activity (work items they
+    /// touched, pull requests they raised, commits) since their last update. Read-only: it never
+    /// writes to the tracker. Polls fresh first unless `--no-poll`.
+    Activity {
+        /// Sign-in email of the person. At least one of `--email` / `--name` is required.
+        #[arg(long)]
+        email: Option<String>,
+        /// Display name. Derived from the email when omitted (`sam.owner@x` -> `Sam Owner`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Window start: `24h`, `3d`, a date (`2026-11-11`) or an RFC 3339 time. Defaults to the
+        /// last update you marked with `--mark-used`, else 24 hours ago.
+        #[arg(long)]
+        since: Option<String>,
+        /// Window end, same forms as `--since`. Defaults to now.
+        #[arg(long)]
+        until: Option<String>,
+        /// A file holding your update format and standing rules.
+        #[arg(long)]
+        style_file: Option<String>,
+        /// A one-off steer for this draft.
+        #[arg(long, default_value = "")]
+        guidance: String,
+        /// Extra work item ids to include (comma separated), e.g. ones from your sessions.
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<i64>,
+        /// Print the exact prompt instead of the draft.
+        #[arg(long)]
+        show_prompt: bool,
+        /// After drafting, record now as the last update, so the next window starts here.
+        #[arg(long)]
+        mark_used: bool,
+        /// Use the already-stored data without polling first.
+        #[arg(long)]
+        no_poll: bool,
+        /// Do not read this machine's Claude Code session history (it is read by default, locally,
+        /// with credentials redacted, and only for the single local owner).
+        #[arg(long)]
+        no_claude_history: bool,
+    },
     /// Generate AI tag suggestions over the backlog and store them (advisory -
     /// never applied; review + apply in the GUI). Uses the owner's configured AI
     /// backend: the embedded model (add `--features cuda` to run it on an NVIDIA
     /// GPU) or a cloud provider. Polls fresh first unless `--no-poll`.
     Tag {
         /// Only tag items assigned to this person (case-insensitive substring of
-        /// the display name, e.g. "Andrew Kidd"). Omit to tag the whole scope.
+        /// the display name, e.g. "Sam Owner"). Omit to tag the whole scope.
         #[arg(long)]
         assignee: Option<String>,
         /// Tag the already-stored items without polling first.
@@ -152,6 +192,34 @@ async fn main() -> anyhow::Result<()> {
             cmd_report(&service, cli.json, from, to, poll, team).await
         }
         Command::Config { action } => cmd_config(&service, action).await,
+        Command::Activity {
+            email,
+            name,
+            since,
+            until,
+            style_file,
+            guidance,
+            include,
+            show_prompt,
+            mark_used,
+            no_poll,
+            no_claude_history,
+        } => {
+            let args = ActivityArgs {
+                email,
+                name,
+                since,
+                until,
+                style_file,
+                guidance,
+                include,
+                show_prompt,
+                mark_used,
+                no_poll,
+                no_claude_history,
+            };
+            cmd_activity(&service, cli.json, team, args).await
+        }
         Command::Tag { assignee, no_poll } => {
             cmd_tag(&service, cli.json, no_poll, team, assignee.as_deref()).await
         }
@@ -278,6 +346,166 @@ async fn cmd_report(
             Some(rate) => println!("  success rate: {:.1}%", rate * 100.0),
             None => println!("  success rate: n/a (no completed runs)"),
         }
+    }
+    Ok(())
+}
+
+struct ActivityArgs {
+    email: Option<String>,
+    name: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    style_file: Option<String>,
+    guidance: String,
+    include: Vec<i64>,
+    show_prompt: bool,
+    mark_used: bool,
+    no_poll: bool,
+    no_claude_history: bool,
+}
+
+/// Parse a window bound: a relative age (`24h`, `3d`, `90m`) measured back from `now`, a date
+/// (midnight UTC), or an RFC 3339 timestamp.
+fn parse_time(input: &str, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
+    let s = input.trim();
+    anyhow::ensure!(!s.is_empty(), "empty time");
+    if let Some(unit) = s.chars().last().filter(|c| matches!(c, 'm' | 'h' | 'd')) {
+        if let Ok(n) = s[..s.len() - 1].parse::<i64>() {
+            anyhow::ensure!(n >= 0, "a relative time cannot be negative: {s}");
+            let d = match unit {
+                'm' => Duration::minutes(n),
+                'h' => Duration::hours(n),
+                _ => Duration::days(n),
+            };
+            return Ok(now - d);
+        }
+    }
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Ok(t.with_timezone(&Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).expect("midnight is valid").and_utc());
+    }
+    anyhow::bail!("cannot read \"{s}\" as a time; use 24h, 3d, 2026-11-11 or an RFC 3339 time")
+}
+
+/// The person to summarise, from `--email` / `--name`. A display name is derived from the
+/// email's local part when not given, so tracker matching still has a name to try.
+fn person_from(
+    name: Option<&str>,
+    email: Option<&str>,
+) -> anyhow::Result<poseidon_core::ActivityPerson> {
+    let email = email.map(str::trim).filter(|e| !e.is_empty());
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    let derived = email.map(|e| {
+        e.split('@')
+            .next()
+            .unwrap_or(e)
+            .split(['.', '_', '-'])
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let mut c = p.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let name = name.map(str::to_string).or(derived).ok_or_else(|| {
+        anyhow::anyhow!("give --email and/or --name to say who the update is for")
+    })?;
+    Ok(poseidon_core::ActivityPerson {
+        name,
+        unique_name: email.map(str::to_string),
+    })
+}
+
+/// Draft a progress update for one person. Read-only; see
+/// `poseidon_server::Service::activity_summary`.
+async fn cmd_activity(
+    service: &Service,
+    json: bool,
+    team: Option<&str>,
+    a: ActivityArgs,
+) -> anyhow::Result<()> {
+    let now = Utc::now();
+    let person = person_from(a.name.as_deref(), a.email.as_deref())?;
+    let since = a.since.as_deref().map(|s| parse_time(s, now)).transpose()?;
+    let until = a.until.as_deref().map(|s| parse_time(s, now)).transpose()?;
+    let style = match &a.style_file {
+        Some(path) => Some(
+            std::fs::read_to_string(path).with_context(|| format!("reading style file {path}"))?,
+        ),
+        None => None,
+    };
+    if !a.no_poll {
+        service.poll_once().await;
+    }
+    let summary = service
+        .activity_summary(poseidon_server::ActivitySummaryRequest {
+            person,
+            team: team.map(str::to_string),
+            since,
+            until,
+            style,
+            guidance: a.guidance,
+            referenced_work_item_ids: a.include,
+            session_digests: Vec::new(),
+            include_claude_history: !a.no_claude_history,
+            include_prompt: a.show_prompt,
+            prompt_only: a.show_prompt,
+        })
+        .await?;
+
+    if a.mark_used && !a.show_prompt {
+        service.mark_activity_update_used().await?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    if a.show_prompt {
+        println!("{}", summary.prompt.as_deref().unwrap_or_default());
+        return Ok(());
+    }
+    eprintln!(
+        "{} - {} to {}: {} work item(s), {} pull request(s), {} commit(s), {} Claude Code session(s)",
+        summary.person.name,
+        summary.window.since.format("%Y-%m-%d %H:%M"),
+        summary.window.until.format("%Y-%m-%d %H:%M"),
+        summary.counts.work_items,
+        summary.counts.pull_requests,
+        summary.counts.commits,
+        summary.counts.claude_sessions,
+    );
+    match &summary.draft {
+        Some(draft) => println!("{draft}"),
+        None => {
+            println!("(no draft - evidence only)");
+            for e in &summary.events {
+                println!(
+                    "  {}  {:<14} {} {}",
+                    e.at.format("%m-%d %H:%M"),
+                    e.kind.label(),
+                    e.ref_id.map(|i| i.to_string()).unwrap_or_default(),
+                    e.title
+                );
+            }
+        }
+    }
+    for c in &summary.unsupported_citations {
+        eprintln!("  ! the draft cites {c}, which is not in the evidence");
+    }
+    if summary.counts.unlinked_pull_requests > 0 {
+        eprintln!(
+            "  - {} pull request(s) not linked to a listed work item were left out",
+            summary.counts.unlinked_pull_requests
+        );
+    }
+    for n in &summary.notes {
+        eprintln!("  - {n}");
     }
     Ok(())
 }
@@ -423,4 +651,78 @@ async fn cmd_config(service: &Service, action: ConfigCmd) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 12, 10, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn relative_times_count_back_from_now() {
+        assert_eq!(
+            parse_time("24h", now()).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 11, 10, 0, 0).unwrap()
+        );
+        assert_eq!(
+            parse_time("3d", now()).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 9, 10, 0, 0).unwrap()
+        );
+        assert_eq!(
+            parse_time("90m", now()).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 12, 8, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn dates_and_rfc3339_are_read_as_utc() {
+        assert_eq!(
+            parse_time("2026-11-11", now()).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 11, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            parse_time("2026-11-11T09:30:00+01:00", now()).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 11, 8, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn nonsense_times_are_rejected_with_a_helpful_message() {
+        for bad in ["", "soon", "-3d", "h", "24x", "2026-13-40"] {
+            assert!(
+                parse_time(bad, now()).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let msg = parse_time("soon", now()).unwrap_err().to_string();
+        assert!(
+            msg.contains("24h"),
+            "message should show valid forms: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_name_is_derived_from_the_email_when_not_given() {
+        let p = person_from(None, Some("sam.owner@example.com")).unwrap();
+        assert_eq!(p.name, "Sam Owner");
+        assert_eq!(p.unique_name.as_deref(), Some("sam.owner@example.com"));
+    }
+
+    #[test]
+    fn an_explicit_name_wins_and_name_alone_is_enough() {
+        let p = person_from(Some("S. Owner"), Some("sam.owner@example.com")).unwrap();
+        assert_eq!(p.name, "S. Owner");
+        let only_name = person_from(Some("Sam Owner"), None).unwrap();
+        assert_eq!(only_name.unique_name, None);
+    }
+
+    #[test]
+    fn who_the_update_is_for_is_required() {
+        assert!(person_from(None, None).is_err());
+        assert!(person_from(Some("  "), Some(" ")).is_err());
+    }
 }

@@ -26,8 +26,16 @@ use async_trait::async_trait;
 use poseidon_core::{TagSuggestion, WorkItem};
 use serde::Deserialize;
 
+mod activity;
+pub mod claude_history;
 mod embedded;
 pub mod presets;
+pub use activity::{
+    build_activity_prompt, group_activity, unsupported_citations, ActivityItem, ActivityPr,
+    ActivityUpdateContext, GroupedActivity, SessionDigest, UnsupportedCitation,
+    ACTIVITY_UPDATE_SYSTEM_PROMPT, DEFAULT_ACTIVITY_STYLE, MAX_ACTIVITY_DIGESTS,
+    MAX_ACTIVITY_ITEMS, MAX_DIGEST_CHARS, MAX_PRS_PER_ITEM,
+};
 pub use presets::{OfflineModel, OnlineProvider, OFFLINE_MODELS, ONLINE_PROVIDERS};
 
 /// What we send the model about one item. Deliberately minimal - just what's
@@ -181,6 +189,15 @@ pub trait AiTagger: Send + Sync {
     async fn summarize_capacity(&self, _ctx: &CapacitySummaryContext) -> Result<String, AiError> {
         Err(AiError::Unsupported(
             "AI capacity summaries need an online model (Settings → AI)".into(),
+        ))
+    }
+
+    /// Draft a progress update for one person from their activity in a window. Multi-line
+    /// plain text, shaped by the owner's style. Default: unsupported - needs a model that
+    /// writes free-form prose, so only the online chat / Claude Code backends do it.
+    async fn draft_activity_update(&self, _ctx: &ActivityUpdateContext) -> Result<String, AiError> {
+        Err(AiError::Unsupported(
+            "AI activity summaries need an online model (Settings → AI)".into(),
         ))
     }
 }
@@ -1223,6 +1240,28 @@ fn latest_bundled_claude(base: &std::path::Path) -> Option<std::path::PathBuf> {
         .max_by(|a, b| version_key(a).cmp(&version_key(b)).then_with(|| a.cmp(b)))
 }
 
+/// Whether CLI output says the login is missing or expired. The bundled CLI has used several
+/// wordings (and puts them on stdout or stderr depending on the version).
+fn looks_unauthenticated(text: &str) -> bool {
+    [
+        "Not logged in",
+        "Please run /login",
+        "Failed to authenticate",
+        "claude auth login",
+        "login reached its time limit",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}...")
+}
+
 fn find_claude_exe() -> Option<std::path::PathBuf> {
     // On Windows the `claude` shim in PATH is almost always the Squirrel launcher
     // (%LOCALAPPDATA%\AnthropicClaude\claude.exe). It exits 0 for `--version`
@@ -2196,6 +2235,19 @@ impl AiTagger for ChatTagger {
         Ok(clean_recap_summary(&content))
     }
 
+    async fn draft_activity_update(&self, ctx: &ActivityUpdateContext) -> Result<String, AiError> {
+        // Low temperature: the draft must stay inside the supplied record. Line breaks are
+        // the layout, so unlike the one-paragraph blurbs only a wrapping code fence is removed.
+        let content = self
+            .chat(
+                ACTIVITY_UPDATE_SYSTEM_PROMPT,
+                &build_activity_prompt(ctx),
+                0.2,
+            )
+            .await?;
+        Ok(strip_code_fence(&content))
+    }
+
     async fn audit_item(
         &self,
         input: &AuditInput,
@@ -2261,6 +2313,16 @@ impl AiTagger for ChatTagger {
     }
 }
 
+/// Prompts longer than this go to the Claude Code CLI on stdin instead of its command line. Well
+/// under the ~32,000-character Windows limit, and the arguments of every earlier feature (tag
+/// suggestion, recap blurbs) stay far below it, so they keep using the command line unchanged.
+const MAX_ARG_PROMPT_CHARS: usize = 8_000;
+
+/// Whether `prompt` is too long for the command line.
+fn prompt_via_stdin(prompt: &str) -> bool {
+    prompt.len() > MAX_ARG_PROMPT_CHARS
+}
+
 /// An [`AiTagger`] that shells out to the Claude Code CLI (`claude -p … --print`),
 /// reusing the existing desktop-app authentication. No API key, no proxy, no extra
 /// runtime dependencies. Each call is a blocking subprocess wrapped in
@@ -2293,31 +2355,58 @@ impl ClaudeCodeTagger {
         // original request completes automatically.
         for attempt in 0u8..2 {
             let mut cmd = Command::new(&exe);
-            cmd.args(["--print", &prompt])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            // A long prompt cannot ride on the command line (Windows caps it near 32,000
+            // characters: "The filename or extension is too long"), so it goes in on stdin.
+            let via_stdin = prompt_via_stdin(&prompt);
+            if via_stdin {
+                cmd.arg("--print").stdin(Stdio::piped());
+            } else {
+                cmd.args(["--print", &prompt]);
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(target_os = "windows")]
             cmd.creation_flags(CREATE_NO_WINDOW);
-            let out = cmd
-                .output()
-                .map_err(|e| AiError::Http(format!("claude CLI unavailable: {e}")))?;
+            let out = if via_stdin {
+                use std::io::Write;
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| AiError::Http(format!("claude CLI unavailable: {e}")))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    // Written on its own thread so a large prompt and a large reply cannot
+                    // deadlock on full pipes; dropping `stdin` at the end signals end of input.
+                    let data = prompt.clone();
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(data.as_bytes());
+                    });
+                }
+                child
+                    .wait_with_output()
+                    .map_err(|e| AiError::Http(format!("claude CLI unavailable: {e}")))?
+            } else {
+                cmd.output()
+                    .map_err(|e| AiError::Http(format!("claude CLI unavailable: {e}")))?
+            };
 
             let stderr_str = String::from_utf8_lossy(&out.stderr);
 
             // Detect "not authenticated" — the bundled CLI writes this to STDOUT
             // (not stderr) and exits 1, so we must check both streams.
             let stdout_str = String::from_utf8_lossy(&out.stdout);
-            let not_authed = stderr_str.contains("Not logged in")
-                || stderr_str.contains("Please run /login")
-                || stdout_str.contains("Not logged in")
-                || stdout_str.contains("Please run /login");
+            let not_authed =
+                looks_unauthenticated(&stderr_str) || looks_unauthenticated(&stdout_str);
 
             if not_authed {
                 if !allow_login {
-                    return Err(AiError::Http(
-                        "Claude Code is not signed in - open the Claude desktop app and sign in"
-                            .into(),
-                    ));
+                    let detail = if stdout_str.trim().is_empty() {
+                        stderr_str.trim()
+                    } else {
+                        stdout_str.trim()
+                    };
+                    return Err(AiError::Http(format!(
+                        "Claude Code is not signed in - open the Claude desktop app and sign in \
+                         (or run `claude auth login`). It said: {}",
+                        truncate_chars(detail, 300)
+                    )));
                 }
                 if attempt == 0 {
                     tracing::info!("claude-code not authenticated — opening browser login flow");
@@ -2354,10 +2443,17 @@ impl ClaudeCodeTagger {
             }
 
             if !out.status.success() {
-                tracing::warn!(exit = %out.status, stderr = %stderr_str, "claude-code exited non-zero");
+                // Some CLI versions put their error on stdout and leave stderr empty.
+                let detail = if stderr_str.trim().is_empty() {
+                    stdout_str.trim()
+                } else {
+                    stderr_str.trim()
+                };
+                tracing::warn!(exit = %out.status, detail = %detail, "claude-code exited non-zero");
                 return Err(AiError::Http(format!(
-                    "claude exited {}: {stderr_str}",
-                    out.status
+                    "claude exited {}: {}",
+                    out.status,
+                    truncate_chars(detail, 300)
                 )));
             }
 
@@ -2462,6 +2558,14 @@ impl AiTagger for ClaudeCodeTagger {
             .await
             .map_err(|e| AiError::Http(e.to_string()))??;
         Ok(clean_recap_summary(&content))
+    }
+
+    async fn draft_activity_update(&self, ctx: &ActivityUpdateContext) -> Result<String, AiError> {
+        let prompt = Self::make_prompt(ACTIVITY_UPDATE_SYSTEM_PROMPT, &build_activity_prompt(ctx));
+        let content = tokio::task::spawn_blocking(move || Self::call(prompt))
+            .await
+            .map_err(|e| AiError::Http(e.to_string()))??;
+        Ok(strip_code_fence(&content))
     }
 
     async fn audit_item(
@@ -2598,6 +2702,40 @@ mod tests {
                 .collect(),
             background: "WS = the Widget Service team.".into(),
         }
+    }
+
+    #[test]
+    fn an_expired_or_missing_login_is_recognised_whichever_wording_the_cli_uses() {
+        for said in [
+            "Not logged in - Please run /login",
+            "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again",
+        ] {
+            assert!(looks_unauthenticated(said), "{said}");
+        }
+        for fine in ["", "Progress:\n- a thing", "rate limited, try again"] {
+            assert!(!looks_unauthenticated(fine), "{fine}");
+        }
+        assert_eq!(truncate_chars("abcdef", 3), "abc...");
+        assert_eq!(truncate_chars("abc", 3), "abc");
+    }
+
+    #[test]
+    fn long_prompts_go_through_stdin_and_short_ones_keep_the_command_line() {
+        assert!(!prompt_via_stdin("a short tag prompt"));
+        assert!(!prompt_via_stdin(&"x".repeat(MAX_ARG_PROMPT_CHARS)));
+        assert!(prompt_via_stdin(&"x".repeat(MAX_ARG_PROMPT_CHARS + 1)));
+        // A busy day's activity prompt is ~30,000 characters: well over the Windows limit that
+        // produced "The filename or extension is too long" as a command-line argument.
+        assert!(prompt_via_stdin(&"x".repeat(31_000)));
+    }
+
+    #[test]
+    fn claude_code_prompts_open_with_the_marker_the_history_reader_skips() {
+        let p = ClaudeCodeTagger::make_prompt("role", "task");
+        assert!(
+            p.starts_with(claude_history::OWN_CALL_MARKER),
+            "history reading would start counting POSEIDON's own calls as the user's work"
+        );
     }
 
     #[test]
